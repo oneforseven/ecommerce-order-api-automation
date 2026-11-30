@@ -24,5 +24,3 @@ class TestLogin:
         BaseRequests().specification_yaml(base_info, testcase)
 
 
-
-
