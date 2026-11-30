@@ -1,196 +1,161 @@
-import os.path
 import allure
-import jsonpath
-import operator
 
-from common.recordlog import logs
 from common.connection import ConnectMySql
+from common.recordlog import logs
+
 
 class Assertions:
-    """
-    接口断言模式封装，支持
-    1.字符串包含
-    2.结果相等断言
-    3.结果不相等断言
-    4.断言接口返回值里面的任意一个数
-    5.数据库断言
-    """
+    @staticmethod
+    def _check_fields(value):
+        """检查字段断言的配置，例如：{'msg': '登录成功'}。"""
+        if not isinstance(value, dict) or not value:
+            raise ValueError("断言内容必须是非空字典")
 
-    def contains_assert(self,value,response,status_code):
-        """
-        第一种模式，字符串包含断言，断言预期结果的字符串是否包含在接口实际返回结果当中
-        :param value: 预期结果，yaml文件validation关键字下的结果
-        :param response: 实际结果
-        :param status_code:
-        :return: 返回flag标识,0表示测试通过，非0则测试失败
-        """
-        # 断言状态标识，0->成功，其他代表失败
-        flag = 0
-        for assert_key,assert_value in value.items():
-            print(assert_key,assert_value)
-            if assert_key == 'status_code':
-                if assert_value != status_code:
-                    flag+=1
-                    logs.error("contains断言失败，返回码【%s】不等于【%s】" %(status_code,assert_value))
-                    allure.attach(f'预期结果：{assert_value}\n实际结果：{status_code}','响应代码断言结果：失败',
-                                  allure.attachment_type.TEXT)
+        if any(not isinstance(key, str) or not key for key in value):
+            raise ValueError("断言字段名必须是非空字符串")
+
+    @staticmethod
+    def _get_actual(response, key, status_code):
+        """读取实际值；这里只读取，不修改响应。"""
+        if key == "status_code":
+            if status_code is None:
+                raise ValueError("断言 HTTP 状态码时必须传入 status_code")
+            return status_code
+
+        if not isinstance(response, dict):
+            raise TypeError("当前字段断言要求响应 JSON 为字典")
+
+        if key not in response:
+            raise AssertionError(f"响应缺少字段：{key}")
+
+        return response[key]
+
+    def equal_assert(self, value, response, status_code=None):
+        """每个指定字段都必须等于预期值。"""
+        self._check_fields(value)
+
+        for key, expected in value.items():
+            actual = self._get_actual(response, key, status_code)
+
+            if actual != expected:
+                raise AssertionError(
+                    f"eq 失败，字段 {key}：预期 {expected!r}，实际 {actual!r}"
+                )
+
+        return 0
+
+    def not_equal_assert(self, value, response, status_code=None):
+        """每个指定字段都必须不等于对应的预期值。"""
+        self._check_fields(value)
+
+        for key, expected in value.items():
+            actual = self._get_actual(response, key, status_code)
+
+            if actual == expected:
+                raise AssertionError(
+                    f"ne 失败，字段 {key}：实际值不应为 {expected!r}"
+                )
+
+        return 0
+
+    def contains_assert(self, value, response, status_code):
+        """字符串检查子串；列表检查是否包含指定元素。"""
+        self._check_fields(value)
+
+        for key, expected in value.items():
+            # 兼容已有 YAML：contains: {status_code: 200}
+            if key == "status_code":
+                self.equal_assert({key: expected}, response, status_code)
+                continue
+
+            actual = self._get_actual(response, key, status_code)
+
+            if isinstance(actual, str) and isinstance(expected, str):
+                matched = expected in actual
+            elif isinstance(actual, list):
+                matched = expected in actual
             else:
-                resp_list = jsonpath.jsonpath(response,"$..%s" %assert_key)
-                if isinstance(resp_list[0],str):
-                    resp_list = ''.join(resp_list)
-                if resp_list:
-                    if assert_value in resp_list:
-                        logs.info("字符串包含断言成功，【%s】,实际结果：【%s】" %(assert_value, resp_list))
-                    else:
-                        flag = flag + 1
-                        logs.error("响应文本断言失败,预期结果：【%s】,实际结果：【%s】" %(assert_value, resp_list))
-                        allure.attach(f'预期结果：{assert_value}\n实际结果：{resp_list}', '响应文本断言结果：失败',
-                                      allure.attachment_type.TEXT)
+                raise TypeError(
+                    f"contains 字段 {key} 必须是字符串或列表；"
+                    "字符串包含断言的预期值也必须是字符串"
+                )
 
-        return flag
+            if not matched:
+                raise AssertionError(
+                    f"contains 失败，字段 {key}："
+                    f"预期包含 {expected!r}，实际 {actual!r}"
+                )
 
+        return 0
 
-    def equal_assert(self,value,response):
-        """
-        相等断言模式
-        :param value: 预期结果，yaml文件里面的validation下的参数
-        :param response: 接口的实际返回结果
-        :return: 返回flag标识,0表示测试通过，非0则测试失败
-        """
-        flag = 0
-        res_lst = []
-        if isinstance(value,dict) and isinstance(response,dict):
-            # 处理实际结果的数据结构，保持与预期结果的数据结构一致
-            for res in response:
-                if list(value.keys())[0] != res:
-                    res_lst.append(res)
-            for rl in res_lst:
-                del response[rl]
+    def assert_mysql(self, value):
+        """将查询得到的所有记录与预期记录比较。"""
+        if not isinstance(value, dict) or set(value) != {"sql", "expected"}:
+            raise ValueError("db 必须包含且只包含 sql、expected")
 
-            # 通过判断实结果的字典和预期结果的字典
-            eq_assert = operator.eq(response,value)
-            if eq_assert:
-                logs.info(f"相等断言成功：接口的实际结果为：{response}，等于预期结果：{str(value)}")
-            else:
-                flag = flag + 1
-                logs.info(f"相等断言失败：接口的实际结果为：{str(value)}，不等于预期结果：{response}")
+        sql = value["sql"]
+        expected = value["expected"]
 
-        else:
-            raise TypeError('相等断言失败--类型错误，预期结果和接口的实际响应的结果为字典类型')
-        return flag
+        if not isinstance(sql, str) or not sql.strip():
+            raise ValueError("db.sql 必须是非空 SQL 字符串")
 
+        if not isinstance(expected, list) or any(
+            not isinstance(row, dict) for row in expected
+        ):
+            raise ValueError("db.expected 必须是字典组成的列表，可为空列表")
 
-    def not_equal_assert(self,value,response):
-        """
-        不相等断言模式
-        :param value: 预期结果，yaml文件里面的validation下的参数
-        :param response: 接口的实际返回结果
-        :return: 返回flag标识,0表示测试通过，非0则测试失败
-        """
-        flag = 0
-        res_lst = []
-        if isinstance(value, dict) and isinstance(response, dict):
-            # 处理实际结果的数据结构，保持与预期结果的数据结构一致
-            for res in response:
-                if list(value.keys())[0] != res:
-                    res_lst.append(res)
-            for rl in res_lst:
-                del response[rl]
+        rows = ConnectMySql().query(sql)
 
-            # 通过判断实结果的字典和预期结果的字典
-            eq_assert = operator.ne(response, value)
-            if eq_assert:
-                logs.info(f"不相等断言成功：接口的实际结果为：{response}，不等于预期结果：{str(value)}")
-            else:
-                flag = flag + 1
-                logs.info(f"不A相等断言失败：接口的实际结果为：{str(value)}，等于预期结果：{response}")
+        if rows is None:
+            raise RuntimeError("数据库查询失败，请查看数据库日志")
 
-        else:
-            raise TypeError('相等断言失败--类型错误，预期结果和接口的实际响应的结果为字典类型')
-        return flag
+        # 你的 fetchall() 返回元组，统一转为列表再比较。
+        actual = list(rows)
 
-    def assert_response_any(self, actual_results, expected_results):
-        """
-        断言接口响应信息中的body的任何属性值
-        :param actual_results: 接口实际响应信息
-        :param expected_results: 预期结果，在接口返回值的任意值
-        :return: 返回flag标识,0表示测试通过，非0则测试失败
-        """
-        flag = 0
+        if actual != expected:
+            raise AssertionError(
+                f"db 失败：预期 {expected!r}，实际 {actual!r}"
+            )
+
+        return 0
+
+    def assert_result(self, expected, response, status_code):
+        """统一校验配置并执行断言。"""
+        handlers = {
+            "contains": self.contains_assert,
+            "eq": self.equal_assert,
+            "ne": self.not_equal_assert,
+        }
+
         try:
-            exp_key = list(expected_results.keys())[0]
-            if exp_key in actual_results:
-                act_value = actual_results[exp_key]
-                rv_assert = operator.eq(act_value, list(expected_results.values())[0])
-                if rv_assert:
-                    logs.info("响应结果任意值断言成功")
+            if not isinstance(expected, list) or not expected:
+                raise ValueError("validation 必须是非空列表")
+
+            # 先检查所有断言的名称，避免拼写错误被静默忽略。
+            for rule in expected:
+                if not isinstance(rule, dict) or len(rule) != 1:
+                    raise ValueError("每条断言必须是只有一个操作符的字典")
+
+                op = next(iter(rule))
+
+                if op not in (*handlers, "db"):
+                    raise ValueError(f"不支持的断言类型：{op!r}")
+
+            for rule in expected:
+                op, value = next(iter(rule.items()))
+
+                if op == "db":
+                    self.assert_mysql(value)
                 else:
-                    flag += 1
-                    logs.error("响应结果任意值断言失败")
-        except Exception as e:
-            logs.error(e)
+                    handlers[op](value, response, status_code)
+
+            logs.info("全部断言通过")
+
+        except Exception as exc:
+            logs.error("断言失败或配置异常：%s", exc)
+            allure.attach(
+                str(exc),
+                name="断言失败或配置异常",
+                attachment_type=allure.attachment_type.TEXT,
+            )
             raise
-        return flag
-
-
-    def assert_mysql(self,expected_sql):
-        """
-        数据库断言
-        :param expected_sql: 预期结果
-        :return: 返回flag标识,0表示测试通过，非0则测试失败
-        """
-        flag = 0
-        conn = ConnectMySql()
-        db_value = conn.query(expected_sql)
-        if db_value is not None:
-            logs.info("数据库断言成功")
-        else:
-            flag = flag + 1
-            logs.error("数据库断言失败，请检查数据库是否存在该数据！")
-        return flag
-
-
-    def assert_result(self,expected,response,status_code):
-        """
-        断言模式：通过all_flag标记
-        :param expected: 预期结果
-        :param response: 实际返回结果，需要json格式
-        :param status_code: 实际返回状态码
-        :return:
-        """
-        all_flag = 0
-        # 断言状态标识，0->成功，其他代表失败
-        # 下面分几种模式断言预期值判断
-        try:
-            for yq in expected:
-                for key,value in yq.items():
-                    if key == 'contains':
-                        flag = self.contains_assert(value,response,status_code)
-                        all_flag = all_flag + flag
-                    elif key == 'eq':
-                        flag = self.equal_assert(value,response)
-                        all_flag = all_flag + flag
-                    elif key == 'ne':
-                        flag = self.not_equal_assert(value,response)
-                        all_flag = all_flag + flag
-                    elif key == 'db':
-                        flag = self.assert_mysql(value)
-                        all_flag = all_flag + flag
-
-            assert all_flag == 0
-            logs.info("测试成功！")
-        except AssertionError:
-            logs.error("测试失败！")
-            raise
-        except Exception as e:
-            logs.error(f"异常信息：{e}")
-            raise
-
-        if all_flag == 0:
-            logs.info("测试成功")
-            assert True
-        else:
-            logs.error("测试失败")
-            assert False
-
-
